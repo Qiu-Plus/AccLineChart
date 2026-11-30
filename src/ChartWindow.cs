@@ -47,6 +47,8 @@ internal static class ChartWindow
     private static GUIStyle _smallStyle;
     private static GUIStyle _centerStyle;
     private static GUIStyle _rightStyle;
+    private static GUIStyle _dimTextStyle;
+    private static GUIStyle _dimRightStyle;
     private static GUIStyle _badgeStyle;
     private static Font _font;
 
@@ -69,8 +71,7 @@ internal static class ChartWindow
     private static string _hexBuffer = "";
 
     // Multiplayer view mode: all players vs one selected player (F8 / legend click).
-    private static bool _viewAll = true;
-    private static int _focusedUid;
+    private static readonly HashSet<int> _hiddenUids = new();
     private static int _hoverUid;
     private static readonly List<(Rect Rect, int Uid)> _legendRows = new(16);
     private static Rect _legendArea;
@@ -149,6 +150,7 @@ internal static class ChartWindow
         _draggingMove = false;
         _draggingResize = false;
         _activeSlider = -1;
+        _hiddenUids.Clear();
         SettingManager.WindowRect = _rect;
         SettingManager.Save();
     }
@@ -349,6 +351,16 @@ internal static class ChartWindow
             normal = { textColor = TextColor },
         };
 
+        var dimColor = new Color(TextDim.r, TextDim.g, TextDim.b, 0.55f);
+        _dimTextStyle = new GUIStyle(_textStyle)
+        {
+            normal = { textColor = dimColor },
+        };
+        _dimRightStyle = new GUIStyle(_rightStyle)
+        {
+            normal = { textColor = dimColor },
+        };
+
         _badgeStyle = new GUIStyle(GUI.skin.label)
         {
             fontSize = 12,
@@ -502,8 +514,15 @@ internal static class ChartWindow
                 {
                     if (legendRect.width > 0f && legendRect.Contains(mouse))
                     {
-                        _focusedUid = legendUid;
-                        _viewAll = false;
+                        // Click toggles this player's curve: first click adds/removes it from the
+                        // custom set, a second click restores it.
+                        if (!_hiddenUids.Add(legendUid))
+                        {
+                            _hiddenUids.Remove(legendUid);
+                        }
+
+                        Logger.Msg($"[ChartWindow] player uid={legendUid} " +
+                                   (_hiddenUids.Contains(legendUid) ? "hidden" : "shown"));
                         e.Use();
                         return;
                     }
@@ -703,6 +722,27 @@ internal static class ChartWindow
         return _allSeries;
     }
 
+    /// <summary>All series that are currently allowed on the chart (players unchecked in the list are skipped).</summary>
+    private static List<PlayerSeries> VisibleSeries()
+    {
+        var all = CollectSeries();
+        if (_hiddenUids.Count == 0)
+        {
+            return new List<PlayerSeries>(all);
+        }
+
+        var visible = new List<PlayerSeries>(all.Count);
+        foreach (var player in all)
+        {
+            if (!_hiddenUids.Contains(player.Uid))
+            {
+                visible.Add(player);
+            }
+        }
+
+        return visible;
+    }
+
     /// <summary>Room left / new battle: leave multiplayer view so stale players disappear.</summary>
     internal static void LeaveMultiplayerView()
     {
@@ -713,27 +753,18 @@ internal static class ChartWindow
         }
     }
 
-    /// <summary>F8: switch between "all players in one panel" and "only the selected player".</summary>
+    /// <summary>F8: clear the custom selection and show every player's curve again.</summary>
     internal static void ToggleAllPlayers()
     {
         if (!_visible)
         {
             ShowMultiplayer();
-            _viewAll = true;
+            _hiddenUids.Clear();
             return;
         }
 
-        _viewAll = !_viewAll;
-        if (!_viewAll)
-        {
-            var series = CollectSeries();
-            if (series.Count > 0 && series.All(p => p.Uid != _focusedUid))
-            {
-                _focusedUid = series[0].Uid;
-            }
-        }
-
-        Logger.Msg($"[ChartWindow] view all={_viewAll} focusedUid={_focusedUid}");
+        _hiddenUids.Clear();
+        Logger.Msg("[ChartWindow] all players shown (F8)");
     }
 
     /// <summary>Show the chart with multiplayer results (used when a multiplayer round ends).</summary>
@@ -908,7 +939,7 @@ internal static class ChartWindow
 
         // Hint bar
         GUI.Label(new Rect(_rect.x + 14f, hintTop + 7f, _rect.width - 130f, HintHeight - 12f),
-            "拖动窗口任意处移动 · 右下角缩放 · 点 X 关闭 · 滚轮滚动玩家列表 · 点玩家切换 · F8 全部/单人", _smallStyle);
+            "拖动窗口任意处移动 · 右下角缩放 · 点 X 关闭 · 滚轮滚动玩家列表 · 点玩家显示/隐藏曲线 · F8 全部显示", _smallStyle);
 
         // Resize grip
         _gripRect = new Rect(_rect.xMax - GripSize, _rect.yMax - GripSize, GripSize, GripSize);
@@ -929,14 +960,12 @@ internal static class ChartWindow
             return;
         }
 
-        IReadOnlyList<PlayerSeries> series = CollectSeries();
-        if (!_viewAll)
+        var allSeries = CollectSeries();
+        var series = VisibleSeries();
+        if (series.Count == 0 && allSeries.Count > 0)
         {
-            var focused = series.Where(p => p.Uid == _focusedUid).ToList();
-            if (focused.Count > 0 && focused.Any(p => p.Samples.Count > 0))
-            {
-                series = focused;
-            }
+            GUI.Label(plot, "未选择任何玩家\n点右侧玩家列表可显示/隐藏曲线", _centerStyle);
+            return;
         }
 
         bool hasSamples = false;
@@ -1541,17 +1570,20 @@ internal static class ChartWindow
 
             var row = new Rect(x, rowY, width, 28f);
             _legendRows.Add((row, player.Uid));
-            bool selected = !_viewAll && player.Uid == _focusedUid;
+            bool visible = !_hiddenUids.Contains(player.Uid);
             bool hovered = row.Contains(Event.current.mousePosition);
-            if (selected)
-            {
-                DrawRounded(new Rect(row.x - 4f, row.y + 1f, row.width + 8f, row.height - 2f), AccentDim, 5f);
-            }
-            else if (hovered)
+            if (hovered)
             {
                 DrawRounded(new Rect(row.x - 4f, row.y + 1f, row.width + 8f, row.height - 2f),
                     new Color(1f, 1f, 1f, 0.05f), 5f);
                 _hoverUid = player.Uid;
+            }
+
+            Color previousGuiColor = GUI.color;
+            Color rowTextColor = visible ? TextColor : TextDim * new Color(1f, 1f, 1f, 0.55f);
+            if (!visible)
+            {
+                GUI.color = new Color(1f, 1f, 1f, 0.45f);
             }
 
             float contentX = row.x;
@@ -1569,9 +1601,13 @@ internal static class ChartWindow
                 contentX += 18f;
             }
 
+            GUI.color = previousGuiColor;
+
             string name = player.IsApproximate ? (player.Name + " ≈") : player.Name;
-            GUI.Label(new Rect(contentX, row.y, row.width - (contentX - row.x) - 68f, 28f), name, _textStyle);
-            GUI.Label(new Rect(row.xMax - 66f, row.y, 66f, 28f), $"{player.FinalAcc:0.00}%", _rightStyle);
+            var nameStyle = visible ? _textStyle : _dimTextStyle;
+            GUI.Label(new Rect(contentX, row.y, row.width - (contentX - row.x) - 68f, 28f), name, nameStyle);
+            GUI.Label(new Rect(row.xMax - 66f, row.y, 66f, 28f), $"{player.FinalAcc:0.00}%",
+                visible ? _rightStyle : _dimRightStyle);
         }
 
         // Scrollbar when the roster does not fit.
